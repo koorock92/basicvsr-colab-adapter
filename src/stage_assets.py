@@ -121,4 +121,9 @@ def stage_vid4(source, target):
 if __name__=='__main__':
     p=argparse.ArgumentParser(); p.add_argument('--source',required=True);p.add_argument('--target',required=True)
     p.add_argument('--vid4-source',required=True);p.add_argument('--vid4-target',required=True)
-    a=p.parse_args();stage(a.source,a.target);stage_vid4(a.vid4_source,a.vid4_target)
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument('--lr-only',action='store_true')
+    mode.add_argument('--vid4-only',action='store_true')
+    a=p.parse_args()
+    if not a.vid4_only: stage(a.source,a.target)
+    if not a.lr_only: stage_vid4(a.vid4_source,a.vid4_target)
