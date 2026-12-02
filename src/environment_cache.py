@@ -41,7 +41,13 @@ def identity(adapter):
 
 
 def verify():
+    # Older verified archives predate TensorBoard logging. Repair only this
+    # tiny dependency, retaining the existing torch/BasicSR environment cache.
+    six_ok=subprocess.check_output([str(PYTHON),'-c',
+        "import importlib.util; s=importlib.util.find_spec('six'); print(bool(s) and __import__('six').__version__=='1.17.0')"],text=True).strip()
+    if six_ok!='True': run([PYTHON,'-m','pip','install','six==1.17.0'])
     run([PYTHON,'-m','pip','check'])
+    run([PYTHON,'-c',"from torch.utils.tensorboard import SummaryWriter; print('TENSORBOARD_IMPORT_OK')"])
     run([PYTHON,'-c',"import sys,torch,torchvision,numpy,basicsr; from basicsr.archs.basicvsr_arch import BasicVSR; assert sys.version_info[:2]==(3,10); assert torch.__version__=='1.13.1+cu117'; print('ENVIRONMENT_VERIFIED',sys.version,torch.__version__,torchvision.__version__,numpy.__version__,basicsr.__version__)"])
 
 
