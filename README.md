@@ -76,10 +76,11 @@ fixed final checkpoint as the primary result; label Vid4-selected checkpoints.
 resume, gradient accumulation, cache continuation/protection, chunk integrity,
 checkpoint rotation and LR endpoint. `tests/full_model_smoke.py` runs the full
 official 64-feature/30-block model forward/backward on CPU using a local pinned
-BasicSR source under `output/BasicSR`; it does not use Colab GPU credits.
+BasicSR source supplied via `--basicsr-root`; it does not use Colab GPU credits.
 
-Validation status and dataset verification evidence are saved under `output/`
-locally and summarized in the execution report, not committed as training data.
+Temporary source checkouts, test results, upload chunks, file-generation helpers
+and local verification reports belong under the workspace `tmp/` directory,
+outside this repository. They are not committed as training data.
 
 Upstream BasicSR is Apache-2.0; this repository references its pinned source
 rather than copying its model implementation.

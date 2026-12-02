@@ -2,10 +2,13 @@
 from pathlib import Path
 import sys
 import time
+import argparse
 import torch
 
 root=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(root/'output/BasicSR'))
+p=argparse.ArgumentParser()
+p.add_argument('--basicsr-root',type=Path,default=root.parent/'tmp/basicvsr-colab-adapter-work/BasicSR')
+sys.path.insert(0,str(p.parse_args().basicsr_root))
 from basicsr.archs.basicvsr_arch import BasicVSR
 from basicsr.losses.basic_loss import CharbonnierLoss
 
