@@ -80,6 +80,8 @@ def measure_candidate(
     validate=False,
     reuse_flow=False,
     amp_flow=False,
+    channels_last=False,
+    operator_trace=None,
 ):
     from basicsr.archs.basicvsr_arch import BasicVSR
     from basicsr.losses.basic_loss import CharbonnierLoss
@@ -89,6 +91,8 @@ def measure_candidate(
     torch.backends.cudnn.benchmark = autotune
     model = BasicVSR(config["num_feat"], config["num_block"]).cuda()
     model.load_state_dict(state["params"])
+    if channels_last:
+        model.to(memory_format=torch.channels_last)
     ema = copy.deepcopy(model).eval()
     if amp and not amp_flow:
         from precision import keep_spynet_fp32
@@ -128,8 +132,19 @@ def measure_candidate(
     model.spynet.register_forward_pre_hook(flow_started)
     model.spynet.register_forward_hook(flow_finished)
     try:
-        for trial in range(args.warmup + args.steps):
+        total_trials = args.warmup + args.steps + int(operator_trace is not None)
+        for trial in range(total_trials):
             flow_events.clear()
+            operator_trial = operator_trace is not None and trial == total_trials - 1
+            if operator_trial:
+                profiler = torch.profiler.profile(
+                    activities=[
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                    ],
+                    record_shapes=True,
+                )
+                profiler.start()
             torch.cuda.synchronize()
             started = time.perf_counter()
             optimizer.zero_grad(set_to_none=True)
@@ -188,9 +203,36 @@ def measure_candidate(
                 )
                 / 1000,
             }
-            if trial >= args.warmup:
+            if trial >= args.warmup and not operator_trial:
                 timings.append(row)
                 losses.append(total_loss)
+            if operator_trial:
+                profiler.stop()
+                profiler.export_chrome_trace(str(operator_trace))
+                operators = []
+                for event in profiler.key_averages(group_by_input_shape=True):
+                    operators.append(
+                        {
+                            "operator": event.key,
+                            "calls": event.count,
+                            "device": str(event.device_type),
+                            "self_gpu_ms": event.self_device_time_total / 1000,
+                            "total_gpu_ms": event.device_time_total / 1000,
+                            "self_cpu_ms": event.self_cpu_time_total / 1000,
+                            "input_shapes": event.input_shapes,
+                        }
+                    )
+                operators.sort(key=lambda row: row["self_gpu_ms"], reverse=True)
+                Path(str(operator_trace) + ".operators.json").write_text(
+                    json.dumps(operators, indent=2)
+                )
+                print("GPU_TOP_OPERATORS " + json.dumps(operators[:15]), flush=True)
+                print(
+                    profiler.key_averages().table(
+                        sort_by="self_device_time_total", row_limit=15
+                    ),
+                    flush=True,
+                )
             print(
                 f"PROFILE_PROGRESS microbatch={microbatch} flow={train_flow} amp={amp} autotune={autotune} "
                 f'trial={trial+1}/{args.warmup+args.steps} seconds={row["seconds"]:.3f}',
@@ -203,6 +245,7 @@ def measure_candidate(
             "cudnn_benchmark": autotune,
             "reuse_mirror_flow": reuse_flow,
             "amp_flow": amp_flow,
+            "channels_last": channels_last,
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
             "losses": losses,
             **{key: statistics.mean(row[key] for row in timings) for key in timings[0]},
@@ -228,6 +271,10 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--compare-amp", action="store_true")
     parser.add_argument("--compare-speed", action="store_true")
+    parser.add_argument("--operator-profile", action="store_true")
+    parser.add_argument("--channels-last", action="store_true")
+    parser.add_argument("--reuse-mirror-flow", action="store_true")
+    parser.add_argument("--amp-flow", action="store_true")
     parser.add_argument("--vid4")
     args = parser.parse_args()
     if not torch.cuda.is_available() or "T4" not in torch.cuda.get_device_name(0):
@@ -239,6 +286,23 @@ def main():
     config = json.loads(Path(args.config).read_text())
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     samples = load_samples(args, config, state)
+    if args.operator_profile:
+        result = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            8,
+            amp=True,
+            autotune=True,
+            reuse_flow=args.reuse_mirror_flow,
+            amp_flow=args.amp_flow,
+            channels_last=args.channels_last,
+            operator_trace=Path(args.output).with_suffix(".trace.json"),
+        )
+        Path(args.output).write_text(json.dumps(result, indent=2))
+        print("OPERATOR_PROFILE_COMPLETE " + json.dumps(result), flush=True)
+        return
     if args.compare_speed:
         if not args.vid4:
             raise ValueError("--compare-speed requires --vid4")
