@@ -94,6 +94,31 @@ Upstream BasicSR is Apache-2.0; this repository references its pinned source
 rather than copying its model implementation.
 # Training monitoring and comparison
 
+## AMP 加速實驗
+
+`configs/baseline.json` 仍保留 FP32 基準；`configs/amp_t4.json` 用於獨立 AMP 分支。
+兩者使用相同模型、資料、HR256、14 幀、effective batch8 和學習率排程。
+AMP 將主幹卷積改為混合精度，SPyNet 和 Charbonnier loss 保留 FP32。
+可用 `--cudnn-benchmark` 讓 cuDNN 選擇較快的卷積演算法；實際設定記錄在環境檔案。
+
+新分支使用 `--initialize-from <FP32 last.pt>`，會保留模型、EMA、Adam、步數、
+資料游標及 RNG，且檢查除了精度之外的設定和資料都相同。
+輸出使用另一個 run 目錄，原始 checkpoint 另存為 `checkpoints/source_state.pt`。
+之後該分支用 `--resume` 接續；完整 checkpoint 包含 `amp_scaler`。
+若梯度溢位，GradScaler 會降低 scale 並重試同一批資料，不增加成功 update 數。
+
+`profile_training.py --compare-amp --vid4 <local Vid4>` 比較同一 checkpoint、
+相同八個 clips 與相同步數的 FP32 / AMP 短訓練。兩者均以 FP32、完整 Vid4 評估。
+暫定門檻是 PSNR 差異不低於 -0.1 dB、SSIM 不低於 -0.002，並檢查 SPyNet 解凍的梯度和顯存。
+這是短期檢查，不代表完整訓練的最終畫質保證；長期仍以定期驗證和 best checkpoints 追蹤。
+
+2026-12-02 第 600 步 checkpoint 的短測結果：FP32 microbatch4 約 4.561 秒 / update，
+AMP microbatch8 約 2.274 秒 / update；每個候選暖機一步、計時兩步。
+同樣完成三次更新後，以相同 FP32 Vid4 評估：AMP 相對 FP32 的 PSNR 差異
+為 -0.000304 dB，SSIM 為 -0.00000248。
+AMP 峰值顯存 11.46 GiB；SPyNet 解凍檢查為 2.489 秒 / update、10.35 GiB。
+這是短期 A/B 結果，不是完整 300,000 步訓練後的品質差異。
+
 ## 日常操作與存檔位置
 
 沿用現有 Notebook，不需要重新建立資料管線。

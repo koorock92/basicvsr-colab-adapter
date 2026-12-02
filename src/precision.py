@@ -3,10 +3,10 @@
 import copy
 from types import MethodType
 
-import torch
-
 
 def _spynet_forward_fp32(module, reference, support):
+    import torch
+
     # 光流會影響後續所有幀的對齊，保留 FP32，避免將誤差沿序列傳播。
     with torch.cuda.amp.autocast(enabled=False):
         return module._original_forward_fp32(reference.float(), support.float())
