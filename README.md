@@ -95,6 +95,12 @@ rather than copying its model implementation.
 # Training monitoring and comparison
 
 The tqdm bar reports optimizer updates and ETA for the current session segment.
+The formal notebook uses the existing RRN buffering settings: two shards ahead,
+unlimited background copy bandwidth, DataLoader prefetch factor 4, persistent
+workers, and `max(2, min(6, cpu_count - 2))` workers. The initial HR staging
+waits for one shard; subsequent shards copy concurrently with GPU training.
+Vid4 stages in a separate background process and is checked before evaluation.
+Operational checkpoints save at update 1, every 100 updates, and segment end.
 `metrics.jsonl` records every update's loss, learning rate, update duration,
 peak GPU memory, cumulative training seconds, and estimated remaining seconds
 for both this segment and the full 300,000-update schedule. Estimates exclude
@@ -111,6 +117,8 @@ PSNR/SSIM are measured during validation, not estimated between validations.
 
 Run `python src/export_metrics.py --run <run-directory>` to produce `train.csv`,
 `validation.csv` (once validation exists), and `training_curves.png`.
+Plot export uses Colab's host Python with matplotlib; it does not need CUDA or
+changes to the cached training environment.
 For baseline comparisons retain the run configuration, pinned source versions,
 GPU, microbatch, precision, dataset identity, and metric protocol with each run.
 Compare quality at equal optimizer updates; compare speed on the same hardware.
