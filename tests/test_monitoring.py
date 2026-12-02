@@ -69,3 +69,7 @@ def test_dashboard_resumed_metrics_and_checkpoint():
     assert "26.0000" in html and "0.80000" in html
     assert "Checkpoint update 100" in html
     assert "&lt;unsafe&gt;" in html and "<unsafe>" not in html
+    ui.line('BasicVSR session updates: 50% CHECKPOINT update=200 path=/drive/last.pt')
+    assert ui.checkpoint == 200
+    ui.record({'event':'train', 'update':99, 'loss':.03, 'lr':.0002, 'seconds':50.})
+    assert list(ui.recent) == [7.]

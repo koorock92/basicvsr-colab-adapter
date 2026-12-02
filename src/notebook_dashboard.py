@@ -36,6 +36,7 @@ def metric(value, digits=4):
 class Dashboard:
     def __init__(self):
         self.update = 0
+        self.start_update = None
         self.target = 0
         self.total = 300000
         self.cursor = (1, 0, 0)
@@ -51,7 +52,9 @@ class Dashboard:
         if row.get("event") == "train" or "loss" in row:
             self.update, self.loss, self.lr = row["update"], row["loss"], row["lr"]
             self.cursor = row.get("cursor", self.cursor)
-            self.recent.append(row["seconds"])
+            # 續訓的 ETA 只使用本次啟動後的速度，避免混入舊 microbatch 紀錄。
+            if self.start_update is None or row["update"] > self.start_update:
+                self.recent.append(row["seconds"])
         elif row.get("event") == "validation":
             self.psnr, self.ssim = row["psnr"], row["ssim"]
             self.validation_update = row["update"]
@@ -63,6 +66,10 @@ class Dashboard:
             )
 
     def line(self, line):
+        # tqdm 可能與存檔訊息出現在同一行，仍要更新面板的存檔步數。
+        checkpoint_marker = line.find("CHECKPOINT update=")
+        if checkpoint_marker >= 0:
+            line = line[checkpoint_marker:]
         if line.startswith("RUN_START "):
             data = json.loads(line[len("RUN_START ") :])
             self.update, self.target, self.total = (
@@ -70,6 +77,8 @@ class Dashboard:
                 data["target"],
                 data["total_updates"],
             )
+            self.start_update = self.update
+            self.recent.clear()
             self.checkpoint = data.get("checkpoint", 0)
             self.best_psnr, self.best_ssim = data.get("best_psnr"), data.get(
                 "best_ssim"
@@ -154,7 +163,7 @@ def run_dashboard(command, output):
         # 先處理啟動／存檔事件，再讀取每一步已寫入的數值。
         while not lines.empty():
             ui.line(lines.get_nowait())
-        if log.exists():
+        if log.exists() and ui.target:
             with log.open(encoding="utf-8") as stream:
                 stream.seek(offset)
                 pending += stream.read()
