@@ -117,7 +117,8 @@ def main():
     p.add_argument("--vid4", required=True)
     p.add_argument("--spynet", required=True)
     p.add_argument("--output", required=True)
-    p.add_argument("--microbatch", type=int, default=1)
+    # T4 實測：每次 4 clips、累積 2 次，effective batch 仍為 8。
+    p.add_argument("--microbatch", type=int, default=4)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--stop-after", type=int, default=300)
     p.add_argument("--resume", action="store_true")
@@ -300,8 +301,10 @@ def main():
         dynamic_ncols=True,
     )
     with (output / "metrics.jsonl").open("a", buffering=1) as log:
+        last_saved = False
         try:
             while update < target and not stop[0]:
+                last_saved = False
                 started = time.monotonic()
                 next_update = update + 1
                 for param in flow:
@@ -312,7 +315,7 @@ def main():
                 for lq, gt, next_cursor, count in microbatches(
                     stream, config["effective_batch"], a.microbatch
                 ):
-                    # T4 每次處理 1 個 clip；累積 8 個 clip 後才更新一次模型。
+                    # 依 microbatch 分次處理，合計 8 clips 後才更新一次模型。
                     lq, gt = lq.cuda(), gt.cuda()
                     loss = criterion(model(lq), gt) * (
                         count / config["effective_batch"]
@@ -411,18 +414,20 @@ def main():
                                 output / f"checkpoints/best_{key}.pt", payload()
                             )
                     save_checkpoint(last, payload())
+                    last_saved = True
                 if (
                     update == 1
                     or update % a.save_every == 0
                     or update == target
                     or stop[0]
-                ):
+                ) and not last_saved:
                     save_checkpoint(last, payload())
+                    last_saved = True
                 if update % 5000 == 0:
                     save_checkpoint(
                         output / f"checkpoints/update_{update}.pt", payload()
                     )
-            if update and (stop[0] or update == target):
+            if update and (stop[0] or update == target) and not last_saved:
                 save_checkpoint(last, payload())
         finally:
             progress.close()

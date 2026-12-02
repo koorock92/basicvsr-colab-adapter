@@ -133,6 +133,23 @@ Drive 中的輸出目錄：
 兩種 ETA 都會標明，避免把一段的進度當成全部訓練。
 已通過的整合測試預設不重跑，避免每次都多花 GPU 時間。
 
+## T4 效能設定
+
+2026-12-02 使用第 300 步 checkpoint、相同八個 clips、FP32 與相同 Adam 狀態比較：
+
+| Microbatch × 累積次數 | 平均秒 / update | 顯存峰值 GiB |
+| --- | --- | --- |
+| 1 × 8 | 7.004 | 2.450 |
+| 2 × 4 | 4.480 | 4.775 |
+| 4 × 2 | 4.332 | 9.445 |
+
+採用 `--microbatch 4`；effective batch 仍為 8，patch、序列長度、精度與學習率排程不變。
+SPyNet 解凍階段也已測量：4.778 秒 / update，9.795 GiB。
+每個候選一個暖機步、兩個計時步，因此這是短程結果；長跑速度仍以正式 log 為準。
+同批 loss 差異小於 1e-8；不同累積方式不保證浮點運算逐位元一致。
+原設定耗時約 98% 在 GPU forward/backward，資料預取不是目前主要瓶頸。
+測速程式為 `src/profile_training.py`，報告保存在 `/content/tmp/`，不寫入正式訓練的 metrics。
+
 The tqdm bar reports optimizer updates and ETA for the current session segment.
 The formal notebook uses the existing RRN buffering settings: two shards ahead,
 unlimited background copy bandwidth, DataLoader prefetch factor 4, persistent
