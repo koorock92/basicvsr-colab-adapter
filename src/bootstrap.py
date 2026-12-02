@@ -30,10 +30,14 @@ def main():
     content=content.replace("exec(compile(f.read(), version_file, 'exec'))\n    return locals()['__version__']",
         "namespace = {}\n        exec(compile(f.read(), version_file, 'exec'), namespace)\n    return namespace['__version__']")
     setup.write_text(content)
+    requirements=root/'requirements.txt'
+    replacements={'tb-nightly':'tensorboard','opencv-python':'opencv-python-headless'}
+    requirements.write_text('\n'.join(replacements.get(line,line) for line in requirements.read_text().splitlines())+'\n')
     subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', '--no-build-isolation', '-e', str(root)], check=True)
     subprocess.run([sys.executable, '-c', 'from basicsr.archs.basicvsr_arch import BasicVSR; print("BASICSR_IMPORT_OK")'], check=True)
     print(json.dumps({'basicsr_commit': COMMIT, 'python': sys.version,
-                      'compatibility_patch': ['torchvision grayscale import', 'Python 3.13 setup version namespace']}, indent=2))
+                      'compatibility_patch': ['torchvision grayscale import', 'Python 3.13 setup version namespace',
+                                              'stable tensorboard and headless OpenCV package metadata']}, indent=2))
 
 
 if __name__ == '__main__':

@@ -49,6 +49,11 @@ initial Colab test select **T4**, never silently upgrade to L4.
    conda environment's core versions in a Linux Python 3.10.19 venv under
    `/content/tmp/`, using `requirements-linux-py310.txt`. Colab's notebook
    kernel stays unchanged; all training subprocesses use the isolated Python.
+   The tested Linux environment, its Python runtime and the editable BasicSR
+   source are archived under `projects/BasicVSR/environment_cache` on Drive.
+   Later sessions restore and SHA-256-check the archive instead of reinstalling.
+   The cache key includes dependency/installer hashes, machine and libc version;
+   import and dependency checks run after every restore.
 2. Install the pinned BasicSR checkout. The only source compatibility patch
    redirects torchvision's removed `functional_tensor` grayscale import.
 3. Mount Drive and verify the asset inventory before expensive staging.

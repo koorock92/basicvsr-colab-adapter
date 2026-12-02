@@ -140,3 +140,16 @@ def test_stream_cursor_crosses_shard_and_resumes_exactly(tmp_path):
     assert torch.equal(actual['lq'],expected['lq'])
     assert torch.equal(actual['gt'],expected['gt'])
     resumed.close()
+
+
+def test_environment_archive_rejects_traversal_and_external_links(tmp_path,monkeypatch):
+    import tarfile
+    import environment_cache as cache
+    monkeypatch.setattr(cache,'ROOT',tmp_path/'content')
+    for name,relative in [('ENV','tmp/env'),('PYTHONS','tmp/python'),('SOURCE','BasicSR')]:
+        monkeypatch.setattr(cache,name,cache.ROOT/relative)
+    for index,member in enumerate([tarfile.TarInfo('../outside'),tarfile.TarInfo('tmp/env/python')]):
+        if index==1:member.type=tarfile.SYMTYPE;member.linkname='/etc/passwd'
+        path=tmp_path/f'bad{index}.tar.gz'
+        with tarfile.open(path,'w:gz') as archive:archive.addfile(member)
+        with pytest.raises(ValueError,match='Unsafe environment'):cache.restore(path)
