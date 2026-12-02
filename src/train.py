@@ -26,7 +26,7 @@ from paired_data import PairedShard, shuffled_order
 from staging import Stager, save_checkpoint
 
 
-def sample_stream(shards, lr, manifest, cache, cursor, config, workers):
+def sample_stream(shards, lr, manifest, cache, cursor, config, workers, prefetch_ahead=2):
     stage = Stager(shards, cache)
     epoch, position, offset = cursor
     try:
@@ -39,14 +39,15 @@ def sample_stream(shards, lr, manifest, cache, cursor, config, workers):
             with stage.lock:
                 stage.protected = {name}
             hr = stage.get(name)
-            if position + 1 < len(order):
-                stage.prefetch(manifest['train_shards'][order[position+1]]['name'])
+            for ahead in range(1, prefetch_ahead+1):
+                if position + ahead < len(order):
+                    stage.prefetch(manifest['train_shards'][order[position+ahead]]['name'])
             dataset = PairedShard(hr, lr, epoch, position, config['seed'], offset,
                                   config['gt_size'], config['flip_sequence'])
             g = torch.Generator().manual_seed(config['seed'] + epoch * 1000 + position)
             loader = DataLoader(dataset, batch_size=None, num_workers=workers,
                                 pin_memory=True, generator=g,
-                                **({'prefetch_factor': 2} if workers else {}))
+                                **({'prefetch_factor': 4, 'persistent_workers': True} if workers else {}))
             try:
                 for row in loader:
                     yield row
@@ -90,7 +91,9 @@ def main():
     p.add_argument('--resume', action='store_true')
     p.add_argument('--require-t4', action='store_true')
     p.add_argument('--validate-at-end', action='store_true')
+    p.add_argument('--save-every', type=int, default=100, help='Operational checkpoint cadence')
     a = p.parse_args()
+    if a.save_every < 1: raise ValueError('save-every must be positive')
     if a.microbatch < 1 or 8 % a.microbatch:
         raise ValueError('microbatch must divide effective batch 8')
     if not torch.cuda.is_available():
@@ -153,6 +156,8 @@ def main():
     (output/'config/baseline.json').write_text(json.dumps(config, indent=2))
     environment = {'torch': torch.__version__, 'cuda': torch.version.cuda,
                    'gpu': torch.cuda.get_device_name(0), 'microbatch': a.microbatch,
+                   'workers':a.workers, 'prefetch_factor':4, 'shard_prefetch_ahead':2,
+                   'shard_prefetch_mib_s':0, 'save_every':a.save_every,
                    'basicsr_commit':actual, 'adapter_commit': subprocess.check_output(
                        ['git','-C',str(Path(__file__).resolve().parents[1]),'rev-parse','HEAD'],text=True).strip()}
     (output/f'config/environment_at_{update}.json').write_text(json.dumps(environment, indent=2))
@@ -235,7 +240,7 @@ def main():
                     tqdm.write('VALIDATION '+json.dumps(validation), file=sys.stdout)
                     folder = output/'evaluation'; folder.mkdir(exist_ok=True)
                     (folder/f'vid4_{update}_params.json').write_text(json.dumps(result, indent=2))
-                if update % config['save_every'] == 0 or update == target or stop[0]:
+                if update == 1 or update % a.save_every == 0 or update == target or stop[0]:
                     save_checkpoint(last, payload())
                 if update % 5000 == 0:
                     save_checkpoint(output/f'checkpoints/update_{update}.pt', payload())
