@@ -26,6 +26,7 @@ from tqdm import tqdm
 from paired_data import PairedShard, shuffled_order
 from staging import Stager, save_checkpoint
 from precision import check_precision_branch, keep_spynet_fp32
+from performance_options import reuse_mirrored_flow
 from validation_history import (
     empty as empty_history,
     record as record_validation,
@@ -129,6 +130,12 @@ def main():
         help="Create a separate precision branch from a complete checkpoint",
     )
     p.add_argument("--cudnn-benchmark", action="store_true")
+    p.add_argument("--reuse-mirror-flow", action="store_true")
+    p.add_argument(
+        "--amp-flow",
+        action="store_true",
+        help="Allow SPyNet convolutions to use AMP too",
+    )
     p.add_argument("--require-t4", action="store_true")
     p.add_argument("--validate-at-end", action="store_true")
     p.add_argument(
@@ -176,8 +183,10 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     model = BasicVSR(config["num_feat"], config["num_block"], a.spynet).cuda()
     ema = copy.deepcopy(model).eval()
-    if use_amp:
+    if use_amp and not a.amp_flow:
         keep_spynet_fp32(model)
+    if a.reuse_mirror_flow:
+        reuse_mirrored_flow(model)
     for v in ema.parameters():
         v.requires_grad_(False)
     normal = [v for k, v in model.named_parameters() if "spynet" not in k]
@@ -250,7 +259,8 @@ def main():
         "gpu": torch.cuda.get_device_name(0),
         "microbatch": a.microbatch,
         "precision": config["precision"],
-        "spynet_precision": "fp32",
+        "spynet_precision": "amp" if use_amp and a.amp_flow else "fp32",
+        "reuse_mirror_flow": a.reuse_mirror_flow,
         "cudnn_benchmark": a.cudnn_benchmark,
         "workers": a.workers,
         "prefetch_factor": 4,

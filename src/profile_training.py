@@ -78,6 +78,8 @@ def measure_candidate(
     amp=False,
     autotune=False,
     validate=False,
+    reuse_flow=False,
+    amp_flow=False,
 ):
     from basicsr.archs.basicvsr_arch import BasicVSR
     from basicsr.losses.basic_loss import CharbonnierLoss
@@ -88,10 +90,14 @@ def measure_candidate(
     model = BasicVSR(config["num_feat"], config["num_block"]).cuda()
     model.load_state_dict(state["params"])
     ema = copy.deepcopy(model).eval()
-    if amp:
+    if amp and not amp_flow:
         from precision import keep_spynet_fp32
 
         keep_spynet_fp32(model)
+    if reuse_flow:
+        from performance_options import reuse_mirrored_flow
+
+        reuse_mirrored_flow(model)
     for parameter in ema.parameters():
         parameter.requires_grad_(False)
     normal = [p for name, p in model.named_parameters() if "spynet" not in name]
@@ -107,8 +113,23 @@ def measure_candidate(
     torch.cuda.reset_peak_memory_stats()
     timings = []
     losses = []
+    flow_events = []
+
+    def flow_started(module, inputs):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        flow_events.append([event, None])
+
+    def flow_finished(module, inputs, output):
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        flow_events[-1][1] = event
+
+    model.spynet.register_forward_pre_hook(flow_started)
+    model.spynet.register_forward_hook(flow_finished)
     try:
         for trial in range(args.warmup + args.steps):
+            flow_events.clear()
             torch.cuda.synchronize()
             started = time.perf_counter()
             optimizer.zero_grad(set_to_none=True)
@@ -156,6 +177,10 @@ def measure_candidate(
             row = {
                 "seconds": time.perf_counter() - started,
                 "stacking_seconds": stacking_seconds,
+                "flow_forward_gpu_seconds": sum(
+                    start.elapsed_time(end) for start, end in flow_events
+                )
+                / 1000,
                 "transfer_gpu_seconds": sum(a.elapsed_time(b) for a, b, c in gpu_events)
                 / 1000,
                 "forward_backward_gpu_seconds": sum(
@@ -176,6 +201,8 @@ def measure_candidate(
             "flow_trainable": train_flow,
             "amp": amp,
             "cudnn_benchmark": autotune,
+            "reuse_mirror_flow": reuse_flow,
+            "amp_flow": amp_flow,
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
             "losses": losses,
             **{key: statistics.mean(row[key] for row in timings) for key in timings[0]},
@@ -200,6 +227,7 @@ def main():
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--compare-amp", action="store_true")
+    parser.add_argument("--compare-speed", action="store_true")
     parser.add_argument("--vid4")
     args = parser.parse_args()
     if not torch.cuda.is_available() or "T4" not in torch.cuda.get_device_name(0):
@@ -211,6 +239,81 @@ def main():
     config = json.loads(Path(args.config).read_text())
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     samples = load_samples(args, config, state)
+    if args.compare_speed:
+        if not args.vid4:
+            raise ValueError("--compare-speed requires --vid4")
+        reference = measure_candidate(
+            args, config, state, samples, 8, amp=True, autotune=True, validate=True
+        )
+        results = [reference]
+        for reuse_flow, amp_flow in [(True, False), (True, True)]:
+            try:
+                results.append(
+                    measure_candidate(
+                        args,
+                        config,
+                        state,
+                        samples,
+                        8,
+                        amp=True,
+                        autotune=True,
+                        reuse_flow=reuse_flow,
+                        amp_flow=amp_flow,
+                    )
+                )
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+                print("SPEED_OPTION_REJECTED " + str(error), flush=True)
+                torch.cuda.empty_cache()
+        eligible = [row for row in results if row["peak_gib"] < 12.8]
+        best = min(eligible, key=lambda row: row["seconds"])
+        options = {
+            "reuse_flow": best["reuse_mirror_flow"],
+            "amp_flow": best["amp_flow"],
+        }
+        flow = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            8,
+            train_flow=True,
+            amp=True,
+            autotune=True,
+            **options,
+        )
+        quality = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            8,
+            amp=True,
+            autotune=True,
+            validate=True,
+            **options,
+        )
+        delta = {
+            key: quality["vid4"][key] - reference["vid4"][key]
+            for key in ("psnr", "ssim")
+        }
+        report = {
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "gpu": torch.cuda.get_device_name(0),
+            "checkpoint_update": state["update"],
+            "candidates": results,
+            "flow_check": flow,
+            "quality_check": quality,
+            "quality_delta": delta,
+            "selected_options": options,
+            "accepted": delta["psnr"] >= -0.1
+            and delta["ssim"] >= -0.002
+            and flow["peak_gib"] < 13.0,
+        }
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(report, indent=2))
+        print("SPEED_COMPARISON " + json.dumps(report), flush=True)
+        return
     if args.compare_amp:
         if not args.vid4:
             raise ValueError("--compare-amp requires --vid4")
