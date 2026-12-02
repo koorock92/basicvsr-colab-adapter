@@ -46,6 +46,7 @@ class Dashboard:
         self.checkpoint = 0
         self.recent = deque(maxlen=20)
         self.stage = ""
+        self.precision = "FP32"
         self.event = "Starting trainer"
 
     def record(self, row):
@@ -78,6 +79,7 @@ class Dashboard:
                 data["total_updates"],
             )
             self.start_update = self.update
+            self.precision = data.get("precision", "fp32").upper()
             self.recent.clear()
             self.checkpoint = data.get("checkpoint", 0)
             self.best_psnr, self.best_ssim = data.get("best_psnr"), data.get(
@@ -113,7 +115,7 @@ class Dashboard:
             else "Awaiting first Vid4 validation"
         )
         return f"""<div style="font-family:ui-monospace,Consolas,monospace;padding:16px;background:#111827;color:#e5e7eb;border-radius:10px;line-height:1.65">
-<b>BasicVSR BI×4 · Epoch {self.cursor[0]} · Shard {self.cursor[1]+1}/8 · Update {self.update:,}</b>
+<b>BasicVSR BI×4 · {self.precision} · Epoch {self.cursor[0]} · Shard {self.cursor[1]+1}/8 · Update {self.update:,}</b>
 <div>PSNR: <b style="color:#60a5fa">{metric(self.psnr)}</b> · Best PSNR: <b style="color:#a78bfa">{metric(self.best_psnr)}</b></div>
 <div>SSIM: <b style="color:#60a5fa">{metric(self.ssim,5)}</b> · Best SSIM: <b style="color:#a78bfa">{metric(self.best_ssim,5)}</b></div>
 <div style="color:#9ca3af">{label}</div>

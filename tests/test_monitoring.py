@@ -5,6 +5,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from notebook_dashboard import Dashboard
 from validation_history import empty, record, recover
+from precision import check_precision_branch
+import copy
+import pytest
 
 
 def test_independent_best_metrics_and_legacy_resume(tmp_path):
@@ -69,7 +72,34 @@ def test_dashboard_resumed_metrics_and_checkpoint():
     assert "26.0000" in html and "0.80000" in html
     assert "Checkpoint update 100" in html
     assert "&lt;unsafe&gt;" in html and "<unsafe>" not in html
-    ui.line('BasicVSR session updates: 50% CHECKPOINT update=200 path=/drive/last.pt')
+    ui.line("BasicVSR session updates: 50% CHECKPOINT update=200 path=/drive/last.pt")
     assert ui.checkpoint == 200
-    ui.record({'event':'train', 'update':99, 'loss':.03, 'lr':.0002, 'seconds':50.})
-    assert list(ui.recent) == [7.]
+    ui.record(
+        {"event": "train", "update": 99, "loss": 0.03, "lr": 0.0002, "seconds": 50.0}
+    )
+    assert list(ui.recent) == [7.0]
+
+
+def test_precision_branch_preserves_training_and_data():
+    source = {
+        "config": {
+            "precision": "fp32",
+            "gt_size": 256,
+            "effective_batch": 8,
+            "lr": 0.0002,
+        },
+        "hr_manifest_sha256": "same-data",
+    }
+    target = copy.deepcopy(source)
+    target["config"]["precision"] = "amp"
+    check_precision_branch(source, target)
+    assert source["config"]["precision"] == "fp32"
+    for key, value in [("gt_size", 128), ("lr", 0.0001), ("effective_batch", 4)]:
+        changed = copy.deepcopy(target)
+        changed["config"][key] = value
+        with pytest.raises(ValueError):
+            check_precision_branch(source, changed)
+    changed = copy.deepcopy(target)
+    changed["hr_manifest_sha256"] = "different-data"
+    with pytest.raises(ValueError):
+        check_precision_branch(source, changed)

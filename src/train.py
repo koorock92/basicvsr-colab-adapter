@@ -25,6 +25,7 @@ from tqdm import tqdm
 
 from paired_data import PairedShard, shuffled_order
 from staging import Stager, save_checkpoint
+from precision import check_precision_branch, keep_spynet_fp32
 from validation_history import (
     empty as empty_history,
     record as record_validation,
@@ -121,7 +122,13 @@ def main():
     p.add_argument("--microbatch", type=int, default=4)
     p.add_argument("--workers", type=int, default=2)
     p.add_argument("--stop-after", type=int, default=300)
-    p.add_argument("--resume", action="store_true")
+    resume_options = p.add_mutually_exclusive_group()
+    resume_options.add_argument("--resume", action="store_true")
+    resume_options.add_argument(
+        "--initialize-from",
+        help="Create a separate precision branch from a complete checkpoint",
+    )
+    p.add_argument("--cudnn-benchmark", action="store_true")
     p.add_argument("--require-t4", action="store_true")
     p.add_argument("--validate-at-end", action="store_true")
     p.add_argument(
@@ -144,8 +151,9 @@ def main():
     manifest = json.loads(manifest_bytes)
     if sum(s["samples"] for s in manifest["train_shards"]) != 64612:
         raise ValueError("Expected all 64612 training clips")
-    if config["precision"] != "fp32":
-        raise ValueError("Initial reference run supports FP32 only")
+    if config["precision"] not in ("fp32", "amp"):
+        raise ValueError("Precision must be fp32 or amp")
+    use_amp = config["precision"] == "amp"
     output = Path(a.output)
     output.mkdir(parents=True, exist_ok=True)
     from basicsr.archs.basicvsr_arch import BasicVSR
@@ -163,11 +171,13 @@ def main():
     np.random.seed(config["seed"])
     torch.manual_seed(config["seed"])
     torch.cuda.manual_seed_all(config["seed"])
-    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.benchmark = a.cudnn_benchmark
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     model = BasicVSR(config["num_feat"], config["num_block"], a.spynet).cuda()
     ema = copy.deepcopy(model).eval()
+    if use_amp:
+        keep_spynet_fp32(model)
     for v in ema.parameters():
         v.requires_grad_(False)
     normal = [v for k, v in model.named_parameters() if "spynet" not in k]
@@ -179,6 +189,7 @@ def main():
         weight_decay=0,
     )
     criterion = CharbonnierLoss(loss_weight=1, reduction="mean")
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp, init_scale=1024)
     identity = {
         "config": config,
         "hr_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
@@ -189,11 +200,25 @@ def main():
     cursor, update, best = (1, 0, 0), 0, -float("inf")
     training_seconds = 0.0
     history = empty_history()
-    if a.resume:
+    initialized_from = None
+    if a.initialize_from and last.exists():
+        raise RuntimeError("Precision branch already exists; use --resume")
+    if a.resume or a.initialize_from:
         # 續訓會恢復 optimizer 與資料位置，不是只載入模型權重。
-        state = torch.load(last, map_location="cpu", weights_only=False)
-        if state["identity"] != identity:
+        state_path = last if a.resume else Path(a.initialize_from)
+        state = torch.load(state_path, map_location="cpu", weights_only=False)
+        if a.initialize_from:
+            check_precision_branch(state["identity"], identity)
+            initialized_from = {
+                "checkpoint": str(state_path),
+                "update": state["update"],
+                "precision": state["identity"]["config"]["precision"],
+            }
+            save_checkpoint(output / "checkpoints/source_state.pt", state)
+        elif state["identity"] != identity:
             raise ValueError("Resume config/data identity mismatch")
+        else:
+            initialized_from = state.get("initialized_from")
         model.load_state_dict(state["params"])
         ema.load_state_dict(state["params_ema"])
         optimizer.load_state_dict(state["optimizer"])
@@ -203,8 +228,12 @@ def main():
             state["best_psnr"],
         )
         training_seconds = state.get("training_seconds", 0.0)
+        if use_amp and a.resume:
+            scaler.load_state_dict(state["amp_scaler"])
+        elif use_amp and state.get("amp_scaler"):
+            scaler.load_state_dict(state["amp_scaler"])
         history = state.get("validation_history") or recover_validation(
-            output / "evaluation", update, best
+            state_path.parent.parent / "evaluation", update, best
         )
         random.setstate(state["python_rng"])
         np.random.set_state(state["numpy_rng"])
@@ -220,6 +249,9 @@ def main():
         "cuda": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(0),
         "microbatch": a.microbatch,
+        "precision": config["precision"],
+        "spynet_precision": "fp32",
+        "cudnn_benchmark": a.cudnn_benchmark,
         "workers": a.workers,
         "prefetch_factor": 4,
         "shard_prefetch_ahead": 2,
@@ -262,6 +294,8 @@ def main():
             "best_ssim": history["best_ssim"],
             "validation_history": history,
             "training_seconds": training_seconds,
+            "amp_scaler": scaler.state_dict(),
+            "initialized_from": initialized_from,
             "python_rng": random.getstate(),
             "numpy_rng": np.random.get_state(),
             "torch_rng": torch.get_rng_state(),
@@ -269,7 +303,7 @@ def main():
         }
 
     target = min(config["total_updates"], update + a.stop_after)
-    if a.resume:
+    if a.resume or a.initialize_from:
         for key in ("psnr", "ssim"):
             path = output / f"checkpoints/best_{key}.pt"
             if history["best_" + key + "_update"] == update and not path.exists():
@@ -284,7 +318,8 @@ def main():
                 "best_psnr": history["best_psnr"],
                 "best_ssim": history["best_ssim"],
                 "last_validation": history["last_validation"],
-                "checkpoint": update if a.resume else 0,
+                "checkpoint": update if a.resume or a.initialize_from else 0,
+                "precision": config["precision"],
             }
         ),
         flush=True,
@@ -310,30 +345,51 @@ def main():
                 for param in flow:
                     param.requires_grad_(next_update >= config["fix_flow"])
                 update_lr(optimizer, next_update, config)
-                optimizer.zero_grad(set_to_none=True)
-                loss_value = 0
-                for lq, gt, next_cursor, count in microbatches(
-                    stream, config["effective_batch"], a.microbatch
-                ):
-                    # 依 microbatch 分次處理，合計 8 clips 後才更新一次模型。
-                    lq, gt = lq.cuda(), gt.cuda()
-                    loss = criterion(model(lq), gt) * (
-                        count / config["effective_batch"]
+                # AMP 溢位時重試同一批資料，不前移游標，也不虛增更新步數。
+                rows = [next(stream) for _ in range(config["effective_batch"])]
+                for amp_retry in range(8):
+                    optimizer.zero_grad(set_to_none=True)
+                    loss_value = 0
+                    for lq, gt, next_cursor, count in microbatches(
+                        iter(rows), config["effective_batch"], a.microbatch
+                    ):
+                        lq, gt = lq.cuda(), gt.cuda()
+                        with torch.cuda.amp.autocast(enabled=use_amp):
+                            prediction = model(lq)
+                        # Charbonnier loss 使用 FP32，保留小數值的穩定性。
+                        loss = criterion(prediction.float(), gt) * (
+                            count / config["effective_batch"]
+                        )
+                        if not torch.isfinite(loss):
+                            save_checkpoint(last, payload())
+                            raise RuntimeError("Non-finite loss; update not committed")
+                        scaler.scale(loss).backward()
+                        loss_value += loss.detach().item()
+                        del lq, gt, loss, prediction
+                    scaler.unscale_(optimizer)
+                    finite_gradients = torch.stack(
+                        [
+                            torch.isfinite(parameter.grad).all()
+                            for parameter in model.parameters()
+                            if parameter.grad is not None
+                        ]
+                    ).all()
+                    if finite_gradients:
+                        scaler.step(optimizer)
+                        scaler.update()
+                        break
+                    if not use_amp:
+                        save_checkpoint(last, payload())
+                        raise RuntimeError("Non-finite gradients; update not committed")
+                    # GradScaler 偵測到溢位會跳過 optimizer.step 並降低 scale。
+                    scaler.step(optimizer)
+                    scaler.update()
+                    tqdm.write(
+                        f"AMP_RETRY update={next_update} retry={amp_retry+1} scale={scaler.get_scale()}"
                     )
-                    if not torch.isfinite(loss):
-                        raise RuntimeError("Non-finite loss")
-                    loss.backward()
-                    loss_value += loss.detach().item()
-                    del lq, gt, loss
-                if not torch.stack(
-                    [
-                        torch.isfinite(v.grad).all()
-                        for v in model.parameters()
-                        if v.grad is not None
-                    ]
-                ).all():
-                    raise RuntimeError("Non-finite gradients; update not committed")
-                optimizer.step()
+                else:
+                    save_checkpoint(last, payload())
+                    raise RuntimeError("AMP remained unstable after eight retries")
                 update, cursor = next_update, next_cursor
                 with torch.no_grad():
                     for target_param, source_param in zip(
@@ -351,6 +407,10 @@ def main():
                     "lr": optimizer.param_groups[0]["lr"],
                     "cursor": cursor,
                     "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
+                    "precision": config["precision"],
+                    "microbatch": a.microbatch,
+                    "amp_scale": scaler.get_scale() if use_amp else None,
+                    "amp_retries": amp_retry,
                 }
                 training_seconds += record["seconds"]
                 run_training_seconds += record["seconds"]
@@ -417,6 +477,7 @@ def main():
                     last_saved = True
                 if (
                     update == 1
+                    or update == run_start_update + 1
                     or update % a.save_every == 0
                     or update == target
                     or stop[0]

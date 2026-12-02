@@ -68,15 +68,30 @@ def load_samples(args, config, state):
     return samples
 
 
-def measure_candidate(args, config, state, samples, microbatch, train_flow=False):
+def measure_candidate(
+    args,
+    config,
+    state,
+    samples,
+    microbatch,
+    train_flow=False,
+    amp=False,
+    autotune=False,
+    validate=False,
+):
     from basicsr.archs.basicvsr_arch import BasicVSR
     from basicsr.losses.basic_loss import CharbonnierLoss
 
     # 每個候選從完全相同的權重與 optimizer 狀態開始。
     torch.cuda.empty_cache()
+    torch.backends.cudnn.benchmark = autotune
     model = BasicVSR(config["num_feat"], config["num_block"]).cuda()
     model.load_state_dict(state["params"])
     ema = copy.deepcopy(model).eval()
+    if amp:
+        from precision import keep_spynet_fp32
+
+        keep_spynet_fp32(model)
     for parameter in ema.parameters():
         parameter.requires_grad_(False)
     normal = [p for name, p in model.named_parameters() if "spynet" not in name]
@@ -88,6 +103,7 @@ def measure_candidate(args, config, state, samples, microbatch, train_flow=False
     )
     optimizer.load_state_dict(copy.deepcopy(state["optimizer"]))
     criterion = CharbonnierLoss(loss_weight=1, reduction="mean")
+    scaler = torch.cuda.amp.GradScaler(enabled=amp, init_scale=1024)
     torch.cuda.reset_peak_memory_stats()
     timings = []
     losses = []
@@ -111,12 +127,16 @@ def measure_candidate(args, config, state, samples, microbatch, train_flow=False
                 transfer_start.record()
                 lq, gt = lq.cuda(), gt.cuda()
                 compute_start.record()
-                loss = criterion(model(lq), gt) * (len(rows) / len(samples))
-                loss.backward()
+                with torch.cuda.amp.autocast(enabled=amp):
+                    prediction = model(lq)
+                # Charbonnier 的 eps 很小，loss 保留 FP32，避免半精度下溢。
+                loss = criterion(prediction.float(), gt) * (len(rows) / len(samples))
+                scaler.scale(loss).backward()
                 compute_end.record()
                 total_loss += loss.detach().item()
                 gpu_events.append((transfer_start, compute_start, compute_end))
-                del lq, gt, loss
+                del lq, gt, loss, prediction
+            scaler.unscale_(optimizer)
             if not torch.stack(
                 [
                     torch.isfinite(p.grad).all()
@@ -125,7 +145,8 @@ def measure_candidate(args, config, state, samples, microbatch, train_flow=False
                 ]
             ).all():
                 raise RuntimeError("Non-finite profile gradients")
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             with torch.no_grad():
                 for target, source in zip(ema.parameters(), model.parameters()):
                     target.mul_(config["ema_decay"]).add_(
@@ -146,17 +167,24 @@ def measure_candidate(args, config, state, samples, microbatch, train_flow=False
                 timings.append(row)
                 losses.append(total_loss)
             print(
-                f"PROFILE_PROGRESS microbatch={microbatch} flow={train_flow} "
+                f"PROFILE_PROGRESS microbatch={microbatch} flow={train_flow} amp={amp} autotune={autotune} "
                 f'trial={trial+1}/{args.warmup+args.steps} seconds={row["seconds"]:.3f}',
                 flush=True,
             )
         result = {
             "microbatch": microbatch,
             "flow_trainable": train_flow,
+            "amp": amp,
+            "cudnn_benchmark": autotune,
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
             "losses": losses,
             **{key: statistics.mean(row[key] for row in timings) for key in timings[0]},
         }
+        if validate:
+            from evaluate import evaluate
+
+            optimizer.zero_grad(set_to_none=True)
+            result["vid4"] = evaluate(model, args.vid4)
         print("COMPUTE_PROFILE " + json.dumps(result), flush=True)
         return result
     finally:
@@ -171,6 +199,8 @@ def main():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--compare-amp", action="store_true")
+    parser.add_argument("--vid4")
     args = parser.parse_args()
     if not torch.cuda.is_available() or "T4" not in torch.cuda.get_device_name(0):
         raise RuntimeError("This profiling run requires the allocated T4")
@@ -181,6 +211,91 @@ def main():
     config = json.loads(Path(args.config).read_text())
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     samples = load_samples(args, config, state)
+    if args.compare_amp:
+        if not args.vid4:
+            raise ValueError("--compare-amp requires --vid4")
+        # 每個候選都從相同 checkpoint 與相同八個 clips 開始。
+        candidates = [
+            (4, False, False),
+            (4, False, True),
+            (4, True, True),
+            (8, True, True),
+        ]
+        results = []
+        for microbatch, amp, autotune in candidates:
+            try:
+                result = measure_candidate(
+                    args,
+                    config,
+                    state,
+                    samples,
+                    microbatch,
+                    amp=amp,
+                    autotune=autotune,
+                    validate=not amp and not autotune,
+                )
+                results.append(result)
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+                print(
+                    "PROFILE_REJECTED "
+                    + json.dumps(
+                        {
+                            "microbatch": microbatch,
+                            "amp": amp,
+                            "autotune": autotune,
+                            "error": str(error),
+                        }
+                    ),
+                    flush=True,
+                )
+                torch.cuda.empty_cache()
+        eligible = [row for row in results if row["amp"] and row["peak_gib"] < 12.8]
+        if not eligible:
+            raise RuntimeError("No stable AMP candidate with sufficient VRAM headroom")
+        best = min(eligible, key=lambda row: row["seconds"])
+        # 先檢查解凍 SPyNet 的梯度，再做相同步數的 FP32 Vid4 品質比較。
+        flow = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            best["microbatch"],
+            train_flow=True,
+            amp=True,
+            autotune=True,
+        )
+        quality = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            best["microbatch"],
+            amp=True,
+            autotune=True,
+            validate=True,
+        )
+        reference = next(
+            row for row in results if not row["amp"] and not row["cudnn_benchmark"]
+        )
+        delta = {
+            key: quality["vid4"][key] - reference["vid4"][key]
+            for key in ("psnr", "ssim")
+        }
+        report = {
+            "checkpoint_update": state["update"],
+            "candidates": results,
+            "flow_check": flow,
+            "amp_quality_check": quality,
+            "quality_delta": delta,
+            "accepted": delta["psnr"] >= -0.1
+            and delta["ssim"] >= -0.002
+            and flow["peak_gib"] < 13.0,
+            "recommended_microbatch": best["microbatch"],
+        }
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(report, indent=2))
+        print("AMP_COMPARISON " + json.dumps(report), flush=True)
+        return
     results = []
     for microbatch in (1, 2, 4):
         try:
