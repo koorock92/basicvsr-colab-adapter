@@ -129,7 +129,8 @@ def main():
                                  lr=config['lr'], betas=config['betas'], weight_decay=0)
     criterion = CharbonnierLoss(loss_weight=1, reduction='mean')
     identity = {'config': config, 'hr_manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
-                'lr_preparation': json.loads((Path(a.lr)/'preparation.json').read_text())}
+                'lr_preparation': json.loads((Path(a.lr)/'preparation.json').read_text()),
+                'lr_checksum': json.loads((Path(a.lr)/'verified.json').read_text())}
     last = output/'checkpoints/last.pt'
     cursor, update, best = (1,0,0), 0, -float('inf')
     if a.resume:

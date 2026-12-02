@@ -32,12 +32,12 @@ MyDrive/train_ai/datasets/Vid4/
 MyDrive/train_ai/projects/BasicVSR/
 ```
 
-The LR Drive folder contains `data.mdb.partNNN`, `parts.json`, `preparation.json`,
-`meta_info.txt`, `status.json`, and `execution.json`. Parts are transport chunks,
-not sample shards. The connector has a downstream 100 MiB limit, so use 96 MiB
-parts. `stage_assets.py` verifies part hashes, reconstructs the original
-6,710,886,400-byte LMDB locally and verifies its whole SHA-256. HR shards stay
-unchanged. Vid4 GT/BIx4 travels in a split ZIP with an independent hash.
+The current LR Drive folder contains the full `data.mdb`, `preparation.json`,
+`meta_info.txt`, `status.json`, and `execution.json`. Vid4 contains the `GT` and
+`BIx4` directories. `stage_assets.py` resumes copying the 6,710,886,400-byte LR
+LMDB locally and verifies its whole SHA-256, then verifies all 342 Vid4 PNGs
+against `configs/assets.json`. HR shards stay unchanged. Legacy chunked transport
+is also supported, but is not needed for the current user-uploaded assets.
 
 ## Notebook workflow
 

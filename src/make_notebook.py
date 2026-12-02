@@ -48,7 +48,7 @@ def build(revision):
     order=shuffled_order(8,0,1)
     stager=Stager(SHARDS,'/content/basicvsr_cache/hr')
     try:
-        for index in order[:2]: stager.get(manifest['train_shards'][index]['name'])
+        for index in order[:1]: stager.get(manifest['train_shards'][index]['name'])
     finally: stager.close()
     print('CPU_DATA_PREPARATION_OK')
     ''')

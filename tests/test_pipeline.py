@@ -92,6 +92,18 @@ def test_chunk_resume_and_hash_rejection(tmp_path):
     with pytest.raises(RuntimeError,match='Upload integrity'):stage(source,target)
 
 
+def test_whole_lmdb_resume_and_checksum_gate(tmp_path):
+    source,target=tmp_path/'source',tmp_path/'target';source.mkdir();target.mkdir()
+    (source/'data.mdb').write_bytes(b'abcdef')
+    (target/'data.mdb.partial').write_bytes(b'abc')
+    expected={'size':6,'sha256':hashlib.sha256(b'abcdef').hexdigest()}
+    stage(source,target,expected)
+    assert (target/'data.mdb').read_bytes()==b'abcdef'
+    assert json.loads((target/'verified.json').read_text())==expected
+    (target/'data.mdb').unlink();(source/'data.mdb').write_bytes(b'BADBAD')
+    with pytest.raises(RuntimeError,match='SHA256 mismatch'):stage(source,target,expected)
+
+
 def test_checkpoint_retains_previous_and_optimizer_state(tmp_path):
     path=tmp_path/'last.pt'
     model=torch.nn.Linear(1,1);opt=torch.optim.Adam(model.parameters())

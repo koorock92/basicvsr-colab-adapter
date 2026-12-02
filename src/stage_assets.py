@@ -1,4 +1,4 @@
-"""Reconstruct chunked LR into /content; verify each part and whole LMDB hash."""
+"""Stage full or chunked LR and Vid4 locally; verify original content hashes."""
 import argparse
 import json
 from pathlib import Path
@@ -8,11 +8,41 @@ import zipfile
 from staging import digest
 
 
-def stage(source, target):
+def asset_manifest():
+    return json.loads((Path(__file__).resolve().parents[1]/'configs/assets.json').read_text())
+
+
+def stage(source, target, expected=None):
     source, target = Path(source), Path(target)
     if '/drive/' in str(target.resolve()).replace('\\','/'):
         raise ValueError('Asset target must be local /content, not Drive')
     target.mkdir(parents=True, exist_ok=True)
+    if (source/'data.mdb').is_file():
+        import time
+        info=expected or asset_manifest()['lr']
+        src=source/'data.mdb';data=target/'data.mdb'
+        if src.stat().st_size!=info['size']:raise RuntimeError('LR source size mismatch')
+        if not data.exists() or digest(data)!=info['sha256']:
+            temp=target/'data.mdb.partial'
+            offset=temp.stat().st_size if temp.exists() else 0
+            if offset>info['size']:raise RuntimeError('Oversize partial LR')
+            if shutil.disk_usage(target).free<info['size']-offset+15*2**30:
+                raise RuntimeError('Insufficient disk space for local LR staging')
+            copied=offset;last=0
+            with src.open('rb') as reader,temp.open('ab') as writer:
+                reader.seek(offset)
+                while block:=reader.read(8*1024**2):
+                    writer.write(block);copied+=len(block)
+                    if time.monotonic()-last>=5:
+                        print(f'LR_STAGING percent={100*copied/info["size"]:.1f} gib={copied/2**30:.2f}',flush=True)
+                        last=time.monotonic()
+            if digest(temp)!=info['sha256']:raise RuntimeError('LR SHA256 mismatch; inspect partial file before retry')
+            temp.replace(data)
+        for name in ('meta_info.txt','preparation.json','status.json','execution.json'):
+            if (source/name).is_file():shutil.copyfile(source/name,target/name)
+        (target/'verified.json').write_text(json.dumps(info,sort_keys=True))
+        print('LR_READY',target,info['sha256'],flush=True)
+        return
     info = json.loads((source/'parts.json').read_text())
     data = target/'data.mdb'
     if not data.exists() or digest(data) != info['sha256']:
@@ -44,6 +74,7 @@ def stage(source, target):
     for name in ('meta_info.txt','preparation.json','status.json','execution.json'):
         if (source/name).is_file(): shutil.copyfile(source/name,target/name)
     print('LR_READY',target,info['sha256'],flush=True)
+    (target/'verified.json').write_text(json.dumps({'size':info['size'],'sha256':info['sha256']},sort_keys=True))
 
 
 def extract_vid4(archive, target):
@@ -61,6 +92,20 @@ def extract_vid4(archive, target):
 
 def stage_vid4(source, target):
     source,target=Path(source),Path(target)
+    if (source/'GT').is_dir() and (source/'BIx4').is_dir():
+        inventory=asset_manifest()['vid4']
+        target.mkdir(parents=True,exist_ok=True)
+        for relative,info in inventory.items():
+            src=source/relative;dst=target/relative
+            if src.stat().st_size!=info['size']:raise RuntimeError(f'Vid4 source size mismatch: {relative}')
+            if not dst.exists() or digest(dst)!=info['sha256']:
+                dst.parent.mkdir(parents=True,exist_ok=True)
+                temporary=dst.with_suffix('.copying');shutil.copyfile(src,temporary)
+                if digest(temporary)!=info['sha256']:raise RuntimeError(f'Vid4 SHA256 mismatch: {relative}')
+                temporary.replace(dst)
+        (target/'verified.json').write_text(json.dumps({'files':len(inventory),'sha256_verified':True}))
+        print('VID4_READY',target,'verified_files',len(inventory),flush=True)
+        return
     info=json.loads((source/'vid4_parts.json').read_text())
     target.mkdir(parents=True,exist_ok=True)
     archive=target/'Vid4_BIx4.zip'
