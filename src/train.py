@@ -66,8 +66,8 @@ def microbatches(stream, count, size):
 
 
 def update_lr(optimizer, update, config):
-    # BasicSR CosineAnnealingRestartLR: update 1 corresponds to schedule t=1.
-    ratio = (1 + math.cos(math.pi * update / config['total_updates'])) / 2
+    # BasicSR advances schedulers only when current_iter > 1.
+    ratio = (1 + math.cos(math.pi * (update-1) / config['total_updates'])) / 2
     for group, multiplier in zip(optimizer.param_groups, [1, config['flow_lr_mul']]):
         base = config['lr'] * multiplier
         group['lr'] = config['eta_min'] + (base-config['eta_min']) * ratio

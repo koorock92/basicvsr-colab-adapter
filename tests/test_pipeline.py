@@ -119,6 +119,9 @@ def test_learning_rate_matches_basicsr_cosine():
     a=torch.nn.Parameter(torch.ones(1));b=torch.nn.Parameter(torch.ones(1))
     opt=torch.optim.Adam([{'params':[a]},{'params':[b]}])
     config={'lr':2e-4,'eta_min':1e-7,'flow_lr_mul':.125,'total_updates':300000}
+    update_lr(opt,1,config)
+    assert opt.param_groups[0]['lr']==config['lr']
+    assert opt.param_groups[1]['lr']==config['lr']*config['flow_lr_mul']
     update_lr(opt,300000,config)
     assert all(abs(g['lr']-1e-7)<1e-12 for g in opt.param_groups)
 
