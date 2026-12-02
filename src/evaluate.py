@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+from performance_options import eager_evaluation
 
 
 @torch.inference_mode()
@@ -37,7 +38,8 @@ def evaluate(model, root, device="cuda"):
                     / 255
                 )
             x = torch.stack(inputs).unsqueeze(0).to(device)
-            output = model(x)[0].cpu()
+            with eager_evaluation(model):
+                output = model(x)[0].cpu()
             del x
             psnr, ssim = [], []
             for prediction, gp in zip(output, gt_paths):

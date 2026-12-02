@@ -26,7 +26,7 @@ from tqdm import tqdm
 from paired_data import PairedShard, shuffled_order
 from staging import Stager, save_checkpoint
 from precision import check_precision_branch, keep_spynet_fp32
-from performance_options import reuse_mirrored_flow
+from performance_options import reuse_mirrored_flow, compile_trunks
 from validation_history import (
     empty as empty_history,
     record as record_validation,
@@ -131,6 +131,13 @@ def main():
     )
     p.add_argument("--cudnn-benchmark", action="store_true")
     p.add_argument("--reuse-mirror-flow", action="store_true")
+    p.add_argument("--channels-last", action="store_true")
+    p.add_argument("--compile-trunks", action="store_true")
+    p.add_argument(
+        "--allow-crop-change",
+        action="store_true",
+        help="Explicitly initialize a separate crop experiment",
+    )
     p.add_argument(
         "--amp-flow",
         action="store_true",
@@ -182,11 +189,15 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     model = BasicVSR(config["num_feat"], config["num_block"], a.spynet).cuda()
+    if a.channels_last:
+        model.to(memory_format=torch.channels_last)
     ema = copy.deepcopy(model).eval()
     if use_amp and not a.amp_flow:
         keep_spynet_fp32(model)
     if a.reuse_mirror_flow:
         reuse_mirrored_flow(model)
+    if a.compile_trunks:
+        compile_trunks(model)
     for v in ema.parameters():
         v.requires_grad_(False)
     normal = [v for k, v in model.named_parameters() if "spynet" not in k]
@@ -217,11 +228,13 @@ def main():
         state_path = last if a.resume else Path(a.initialize_from)
         state = torch.load(state_path, map_location="cpu", weights_only=False)
         if a.initialize_from:
-            check_precision_branch(state["identity"], identity)
+            check_precision_branch(state["identity"], identity, a.allow_crop_change)
             initialized_from = {
                 "checkpoint": str(state_path),
                 "update": state["update"],
                 "precision": state["identity"]["config"]["precision"],
+                "source_gt_size": state["identity"]["config"]["gt_size"],
+                "target_gt_size": config["gt_size"],
             }
             save_checkpoint(output / "checkpoints/source_state.pt", state)
         elif state["identity"] != identity:
@@ -261,6 +274,8 @@ def main():
         "precision": config["precision"],
         "spynet_precision": "amp" if use_amp and a.amp_flow else "fp32",
         "reuse_mirror_flow": a.reuse_mirror_flow,
+        "channels_last": a.channels_last,
+        "compile_trunks": a.compile_trunks,
         "cudnn_benchmark": a.cudnn_benchmark,
         "workers": a.workers,
         "prefetch_factor": 4,

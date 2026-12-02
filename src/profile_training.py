@@ -82,6 +82,7 @@ def measure_candidate(
     amp_flow=False,
     channels_last=False,
     operator_trace=None,
+    compiled_trunks=False,
 ):
     from basicsr.archs.basicvsr_arch import BasicVSR
     from basicsr.losses.basic_loss import CharbonnierLoss
@@ -102,6 +103,10 @@ def measure_candidate(
         from performance_options import reuse_mirrored_flow
 
         reuse_mirrored_flow(model)
+    if compiled_trunks:
+        from performance_options import compile_trunks
+
+        compile_trunks(model)
     for parameter in ema.parameters():
         parameter.requires_grad_(False)
     normal = [p for name, p in model.named_parameters() if "spynet" not in name]
@@ -246,6 +251,7 @@ def measure_candidate(
             "reuse_mirror_flow": reuse_flow,
             "amp_flow": amp_flow,
             "channels_last": channels_last,
+            "compiled_trunks": compiled_trunks,
             "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
             "losses": losses,
             **{key: statistics.mean(row[key] for row in timings) for key in timings[0]},
@@ -272,6 +278,9 @@ def main():
     parser.add_argument("--compare-amp", action="store_true")
     parser.add_argument("--compare-speed", action="store_true")
     parser.add_argument("--operator-profile", action="store_true")
+    parser.add_argument("--candidate-only", action="store_true")
+    parser.add_argument("--quality-check", action="store_true")
+    parser.add_argument("--compile-trunks", action="store_true")
     parser.add_argument("--channels-last", action="store_true")
     parser.add_argument("--reuse-mirror-flow", action="store_true")
     parser.add_argument("--amp-flow", action="store_true")
@@ -286,6 +295,25 @@ def main():
     config = json.loads(Path(args.config).read_text())
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     samples = load_samples(args, config, state)
+    if args.candidate_only:
+        result = measure_candidate(
+            args,
+            config,
+            state,
+            samples,
+            8,
+            amp=True,
+            autotune=True,
+            reuse_flow=args.reuse_mirror_flow,
+            amp_flow=args.amp_flow,
+            channels_last=args.channels_last,
+            compiled_trunks=args.compile_trunks,
+            validate=args.quality_check,
+        )
+        result["config"] = config
+        Path(args.output).write_text(json.dumps(result, indent=2))
+        print("CANDIDATE_COMPLETE " + json.dumps(result), flush=True)
+        return
     if args.operator_profile:
         result = measure_candidate(
             args,

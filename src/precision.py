@@ -19,11 +19,14 @@ def keep_spynet_fp32(model):
         model.spynet.forward = MethodType(_spynet_forward_fp32, model.spynet)
 
 
-def check_precision_branch(source_identity, target_identity):
+def check_precision_branch(source_identity, target_identity, allow_crop_change=False):
     source = copy.deepcopy(source_identity)
     target = copy.deepcopy(target_identity)
     source["config"].pop("precision")
     target["config"].pop("precision")
+    if allow_crop_change:
+        source["config"].pop("gt_size")
+        target["config"].pop("gt_size")
     if source != target:
         raise ValueError(
             "Precision branch may not change model, data, or training schedule"
