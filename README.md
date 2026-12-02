@@ -94,6 +94,45 @@ Upstream BasicSR is Apache-2.0; this repository references its pinned source
 rather than copying its model implementation.
 # Training monitoring and comparison
 
+## 日常操作與存檔位置
+
+沿用現有 Notebook，不需要重新建立資料管線。
+
+後續環境決策：下一次環境調整改用 Colab 現成的 Python / PyTorch。
+目前 session 先保留已驗證環境，只更換訓練面板，避免重新安裝或重跑。
+
+1. 掛載 Drive，還原已保存的 Python / PyTorch / BasicSR 環境。
+2. 檢查本機快取，只補齊 LR 和第一個要讀取的 HR shard。
+3. 開始或從 `last.pt` 續訓。訓練目前 shard 時，背景預取後面兩份。
+4. 固定面板顯示本段進度、ETA、最近一次 Vid4 PSNR / SSIM、各自最佳值及存檔步數。
+
+`uv` 只用於首次建立 Python 環境；`gdown` 只用於首次取得官方權重。
+Drive 資料搬移使用一般檔案讀寫，不靠這兩個工具。訓練程序不需要重新下載已驗證的資料或權重。
+
+Drive 中的輸出目錄：
+
+`train_ai/projects/BasicVSR/runs/basicvsr_vimeo90k_bix4/`
+
+| 檔案 | 用途 |
+| --- | --- |
+| `checkpoints/last.pt` | 最近一次完整訓練狀態，用來接續訓練 |
+| `checkpoints/best_psnr.pt` | Vid4 PSNR 最佳時的完整訓練狀態 |
+| `checkpoints/best_ssim.pt` | Vid4 SSIM 最佳時的完整訓練狀態 |
+| `metrics.jsonl` | 每步 loss、LR、時間與定期驗證分數 |
+| `tensorboard/` | TensorBoard 圖表紀錄 |
+| `train.csv` / `validation.csv` | 本段完成後匯出的數據 |
+| `training_curves.png` | 本段完成後匯出的曲線圖 |
+
+完整 `.pt` 包含模型、EMA、Adam optimizer、步數、資料位置、隨機狀態、
+設定、環境版本、累積訓練秒數，以及最佳驗證指標。
+學習率由保存的設定與步數還原；目前使用 FP32，沒有 AMP scaler。
+最佳檔案在驗證後才會產生；兩個指標各自追蹤，因此可能來自不同步數。
+舊版 `last.pt` 仍可續訓，新增的 SSIM 歷史會從已保存的驗證結果恢復。
+
+完整基準設定為 300,000 次 optimizer updates；Notebook 每段先執行 300 步。
+兩種 ETA 都會標明，避免把一段的進度當成全部訓練。
+已通過的整合測試預設不重跑，避免每次都多花 GPU 時間。
+
 The tqdm bar reports optimizer updates and ETA for the current session segment.
 The formal notebook uses the existing RRN buffering settings: two shards ahead,
 unlimited background copy bandwidth, DataLoader prefetch factor 4, persistent
