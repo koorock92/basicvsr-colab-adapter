@@ -45,7 +45,10 @@ Use the version-pinned notebook in `notebooks/`. CPU preparation and GPU testing
 are separate. Finish uploads and local checks before allocating a GPU. For the
 initial Colab test select **T4**, never silently upgrade to L4.
 
-1. Clone this adapter at the notebook's exact revision; install dependencies.
+1. Clone this adapter at the notebook's exact revision. Rebuild the working
+   conda environment's core versions in a Linux Python 3.10.19 venv under
+   `/content/tmp/`, using `requirements-linux-py310.txt`. Colab's notebook
+   kernel stays unchanged; all training subprocesses use the isolated Python.
 2. Install the pinned BasicSR checkout. The only source compatibility patch
    redirects torchvision's removed `functional_tensor` grayscale import.
 3. Mount Drive and verify the asset inventory before expensive staging.

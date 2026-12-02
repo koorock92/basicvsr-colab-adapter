@@ -1,0 +1,22 @@
+# Core versions match the user's working Windows conda basicSR_example.
+# Linux dependencies below are mutually compatible with numpy 1.23.5.
+--extra-index-url https://download.pytorch.org/whl/cu117
+torch==1.13.1+cu117
+torchvision==0.14.1+cu117
+numpy==1.23.5
+scipy==1.10.1
+scikit-image==0.21.0
+opencv-python-headless==4.8.1.78
+Pillow==9.5.0
+lmdb==1.7.5
+PyYAML==6.0.2
+addict==2.4.0
+future==1.0.0
+requests==2.32.3
+tensorboard==2.14.0
+tqdm==4.67.1
+yapf==0.40.2
+setuptools==80.9.0
+wheel==0.45.1
+Cython==3.0.12
+gdown==5.2.0
