@@ -19,6 +19,8 @@ import time
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
 
 from paired_data import PairedShard, shuffled_order
 from staging import Stager, save_checkpoint
@@ -133,6 +135,7 @@ def main():
                 'lr_checksum': json.loads((Path(a.lr)/'verified.json').read_text())}
     last = output/'checkpoints/last.pt'
     cursor, update, best = (1,0,0), 0, -float('inf')
+    training_seconds = 0.0
     if a.resume:
         state = torch.load(last, map_location='cpu', weights_only=False)
         if state['identity'] != identity:
@@ -140,6 +143,7 @@ def main():
         model.load_state_dict(state['params']); ema.load_state_dict(state['params_ema'])
         optimizer.load_state_dict(state['optimizer'])
         update, cursor, best = state['update'], tuple(state['cursor']), state['best_psnr']
+        training_seconds = state.get('training_seconds', 0.0)
         random.setstate(state['python_rng']); np.random.set_state(state['numpy_rng'])
         torch.set_rng_state(state['torch_rng']); torch.cuda.set_rng_state_all(state['cuda_rng'])
         print(f'RESUMED update={update} cursor={cursor}', flush=True)
@@ -162,10 +166,15 @@ def main():
         return {'schema':1, 'params':model.state_dict(), 'params_ema':ema.state_dict(),
                 'optimizer':optimizer.state_dict(), 'update':update, 'cursor':cursor,
                 'best_psnr':best, 'identity':identity, 'environment':environment,
+                'training_seconds':training_seconds,
                 'python_rng':random.getstate(), 'numpy_rng':np.random.get_state(),
                 'torch_rng':torch.get_rng_state(), 'cuda_rng':torch.cuda.get_rng_state_all()}
     target = min(config['total_updates'], update + a.stop_after)
     torch.cuda.reset_peak_memory_stats()
+    writer = SummaryWriter(str(output/'tensorboard'), purge_step=update+1)
+    run_start_update, run_training_seconds = update, 0.0
+    progress = tqdm(total=target, initial=update, desc='BasicVSR session updates',
+                    file=sys.stdout, mininterval=5, dynamic_ncols=True)
     with (output/'metrics.jsonl').open('a', buffering=1) as log:
         try:
             while update < target and not stop[0]:
@@ -190,17 +199,40 @@ def main():
                     for target_param, source_param in zip(ema.parameters(), model.parameters()):
                         target_param.mul_(config['ema_decay']).add_(source_param, alpha=1-config['ema_decay'])
                 torch.cuda.synchronize()
-                record = {'update':update, 'loss':loss_value, 'seconds':time.monotonic()-started,
+                record = {'event':'train', 'update':update, 'loss':loss_value, 'seconds':time.monotonic()-started,
                           'lr':optimizer.param_groups[0]['lr'], 'cursor':cursor,
                           'peak_gib':torch.cuda.max_memory_allocated()/2**30}
+                training_seconds += record['seconds']
+                run_training_seconds += record['seconds']
+                mean_seconds = run_training_seconds / (update-run_start_update)
+                record.update(training_seconds=training_seconds,
+                              session_eta_seconds=mean_seconds*(target-update),
+                              full_eta_seconds=mean_seconds*(config['total_updates']-update))
                 log.write(json.dumps(record)+'\n')
-                print('TRAIN '+json.dumps(record), flush=True)
+                for key in ('loss', 'lr', 'seconds', 'peak_gib'):
+                    writer.add_scalar('train/'+key, record[key], update)
+                progress.set_postfix(loss=f'{loss_value:.5f}', lr=f'{record["lr"]:.2e}', refresh=False)
+                progress.update(1)
+                if update == 1 or update % 10 == 0 or update == target:
+                    tqdm.write('TRAIN '+json.dumps(record), file=sys.stdout)
                 # Match official VideoRecurrentModel: validation uses raw net_g.
                 if update % config['validate_every'] == 0 or (a.validate_at_end and update == target):
                     # Save before validation so validation OOM cannot lose updates.
                     save_checkpoint(last, payload())
                     result = evaluate(model, a.vid4)
                     best = max(best, result['psnr'])
+                    validation = {'event':'validation', 'update':update, 'dataset':'Vid4',
+                                  'weights':'params', **result}
+                    log.write(json.dumps(validation)+'\n')
+                    for key in ('psnr', 'ssim'):
+                        writer.add_scalar('validation/Vid4/'+key, result[key], update)
+                    for seq, metrics in result['sequences'].items():
+                        for key in ('psnr', 'ssim'):
+                            writer.add_scalar('validation/Vid4/'+seq+'/'+key, metrics[key], update)
+                    writer.flush()
+                    progress.set_postfix(loss=f'{loss_value:.5f}', psnr=f'{result["psnr"]:.3f}',
+                                         ssim=f'{result["ssim"]:.4f}')
+                    tqdm.write('VALIDATION '+json.dumps(validation), file=sys.stdout)
                     folder = output/'evaluation'; folder.mkdir(exist_ok=True)
                     (folder/f'vid4_{update}_params.json').write_text(json.dumps(result, indent=2))
                 if update % config['save_every'] == 0 or update == target or stop[0]:
@@ -210,6 +242,8 @@ def main():
             if update and (stop[0] or update == target):
                 save_checkpoint(last, payload())
         finally:
+            progress.close()
+            writer.close()
             stream.close()
     print(f'RUN_COMPLETE update={update} checkpoint={last}', flush=True)
 

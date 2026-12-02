@@ -92,3 +92,26 @@ outside this repository. They are not committed as training data.
 
 Upstream BasicSR is Apache-2.0; this repository references its pinned source
 rather than copying its model implementation.
+# Training monitoring and comparison
+
+The tqdm bar reports optimizer updates and ETA for the current session segment.
+`metrics.jsonl` records every update's loss, learning rate, update duration,
+peak GPU memory, cumulative training seconds, and estimated remaining seconds
+for both this segment and the full 300,000-update schedule. Estimates exclude
+future validation and checkpoint overhead; early estimates include staging and
+warmup and should be treated as provisional. Cumulative training seconds resume
+with the checkpoint (older checkpoints start this counter at zero).
+
+Vid4 validation runs every 5,000 updates, or at a segment boundary with
+`--validate-at-end`. Each validation appends PSNR/SSIM and all four sequence
+results at the exact optimizer update, using raw `params`, Y-channel metrics,
+border zero, and equal sequence averaging. TensorBoard events are under
+`runs/<name>/tensorboard`; training and validation metrics use separate tags.
+PSNR/SSIM are measured during validation, not estimated between validations.
+
+Run `python src/export_metrics.py --run <run-directory>` to produce `train.csv`,
+`validation.csv` (once validation exists), and `training_curves.png`.
+For baseline comparisons retain the run configuration, pinned source versions,
+GPU, microbatch, precision, dataset identity, and metric protocol with each run.
+Compare quality at equal optimizer updates; compare speed on the same hardware.
+
