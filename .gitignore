@@ -1,0 +1,9 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+output/
+*.pth
+*.pt
+*.mdb
+*.zip
+*.log

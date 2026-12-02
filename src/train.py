@@ -1,0 +1,217 @@
+"""Official BasicVSR modules with explicit accumulation, staged sampling, resume.
+
+Updates are optimizer steps, not microbatches. Data cursors commit only at update
+boundaries. This adapter uses its own full checkpoint schema, not BasicSR .state.
+"""
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import signal
+import subprocess
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from paired_data import PairedShard, shuffled_order
+from staging import Stager, save_checkpoint
+
+
+def sample_stream(shards, lr, manifest, cache, cursor, config, workers):
+    stage = Stager(shards, cache)
+    epoch, position, offset = cursor
+    try:
+        while True:
+            order = shuffled_order(len(manifest['train_shards']), config['seed'], epoch)
+            if position == len(order):
+                epoch, position, offset = epoch + 1, 0, 0
+                continue
+            name = manifest['train_shards'][order[position]]['name']
+            with stage.lock:
+                stage.protected = {name}
+            hr = stage.get(name)
+            if position + 1 < len(order):
+                stage.prefetch(manifest['train_shards'][order[position+1]]['name'])
+            dataset = PairedShard(hr, lr, epoch, position, config['seed'], offset,
+                                  config['gt_size'], config['flip_sequence'])
+            g = torch.Generator().manual_seed(config['seed'] + epoch * 1000 + position)
+            loader = DataLoader(dataset, batch_size=None, num_workers=workers,
+                                pin_memory=True, generator=g,
+                                **({'prefetch_factor': 2} if workers else {}))
+            try:
+                for row in loader:
+                    yield row
+            finally:
+                del loader
+                dataset.close()
+            position, offset = position + 1, 0
+    finally:
+        stage.close()
+
+
+def microbatches(stream, count, size):
+    done = 0
+    while done < count:
+        rows = [next(stream) for _ in range(min(size, count-done))]
+        done += len(rows)
+        yield (torch.stack([r['lq'] for r in rows]), torch.stack([r['gt'] for r in rows]),
+               tuple(int(v) for v in rows[-1]['cursor']), len(rows))
+
+
+def update_lr(optimizer, update, config):
+    # BasicSR CosineAnnealingRestartLR: update 1 corresponds to schedule t=1.
+    ratio = (1 + math.cos(math.pi * update / config['total_updates'])) / 2
+    for group, multiplier in zip(optimizer.param_groups, [1, config['flow_lr_mul']]):
+        base = config['lr'] * multiplier
+        group['lr'] = config['eta_min'] + (base-config['eta_min']) * ratio
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--config', required=True)
+    p.add_argument('--shards', required=True)
+    p.add_argument('--lr', required=True, help='Already-staged local LR LMDB')
+    p.add_argument('--cache', default='/content/basicvsr_cache/hr')
+    p.add_argument('--vid4', required=True)
+    p.add_argument('--spynet', required=True)
+    p.add_argument('--output', required=True)
+    p.add_argument('--microbatch', type=int, default=1)
+    p.add_argument('--workers', type=int, default=2)
+    p.add_argument('--stop-after', type=int, default=300)
+    p.add_argument('--resume', action='store_true')
+    p.add_argument('--require-t4', action='store_true')
+    p.add_argument('--validate-at-end', action='store_true')
+    a = p.parse_args()
+    if a.microbatch < 1 or 8 % a.microbatch:
+        raise ValueError('microbatch must divide effective batch 8')
+    if not torch.cuda.is_available():
+        raise RuntimeError('CUDA required')
+    if a.require_t4 and 'T4' not in torch.cuda.get_device_name(0):
+        raise RuntimeError('This test is restricted to T4')
+    for path in (a.lr, a.cache, a.vid4):
+        if '/drive/' in str(Path(path).resolve()).replace('\\','/'):
+            raise ValueError(f'Training inputs must be staged locally: {path}')
+    config = json.loads(Path(a.config).read_text())
+    manifest_bytes = (Path(a.shards)/'manifest.json').read_bytes()
+    manifest = json.loads(manifest_bytes)
+    if sum(s['samples'] for s in manifest['train_shards']) != 64612:
+        raise ValueError('Expected all 64612 training clips')
+    if config['precision'] != 'fp32':
+        raise ValueError('Initial reference run supports FP32 only')
+    output = Path(a.output)
+    output.mkdir(parents=True, exist_ok=True)
+    from basicsr.archs.basicvsr_arch import BasicVSR
+    from basicsr.losses.basic_loss import CharbonnierLoss
+    from evaluate import evaluate
+    import basicsr
+    source = Path(basicsr.__file__).resolve().parents[1]
+    actual = subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'], text=True).strip()
+    if actual != config['basicsr_commit']:
+        raise ValueError(f'BasicSR version mismatch: {actual}')
+    random.seed(config['seed']); np.random.seed(config['seed']); torch.manual_seed(config['seed'])
+    torch.cuda.manual_seed_all(config['seed'])
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    model = BasicVSR(config['num_feat'], config['num_block'], a.spynet).cuda()
+    ema = copy.deepcopy(model).eval()
+    for v in ema.parameters(): v.requires_grad_(False)
+    normal = [v for k,v in model.named_parameters() if 'spynet' not in k]
+    flow = [v for k,v in model.named_parameters() if 'spynet' in k]
+    optimizer = torch.optim.Adam([{'params':normal}, {'params':flow}],
+                                 lr=config['lr'], betas=config['betas'], weight_decay=0)
+    criterion = CharbonnierLoss(loss_weight=1, reduction='mean')
+    identity = {'config': config, 'hr_manifest_sha256': hashlib.sha256(manifest_bytes).hexdigest(),
+                'lr_preparation': json.loads((Path(a.lr)/'preparation.json').read_text())}
+    last = output/'checkpoints/last.pt'
+    cursor, update, best = (1,0,0), 0, -float('inf')
+    if a.resume:
+        state = torch.load(last, map_location='cpu', weights_only=False)
+        if state['identity'] != identity:
+            raise ValueError('Resume config/data identity mismatch')
+        model.load_state_dict(state['params']); ema.load_state_dict(state['params_ema'])
+        optimizer.load_state_dict(state['optimizer'])
+        update, cursor, best = state['update'], tuple(state['cursor']), state['best_psnr']
+        random.setstate(state['python_rng']); np.random.set_state(state['numpy_rng'])
+        torch.set_rng_state(state['torch_rng']); torch.cuda.set_rng_state_all(state['cuda_rng'])
+        print(f'RESUMED update={update} cursor={cursor}', flush=True)
+    elif last.exists():
+        raise RuntimeError('Existing run: use --resume, never overwrite')
+    (output/'config').mkdir(exist_ok=True)
+    (output/'config/baseline.json').write_text(json.dumps(config, indent=2))
+    environment = {'torch': torch.__version__, 'cuda': torch.version.cuda,
+                   'gpu': torch.cuda.get_device_name(0), 'microbatch': a.microbatch,
+                   'basicsr_commit':actual, 'adapter_commit': subprocess.check_output(
+                       ['git','-C',str(Path(__file__).resolve().parents[1]),'rev-parse','HEAD'],text=True).strip()}
+    (output/f'config/environment_at_{update}.json').write_text(json.dumps(environment, indent=2))
+    freeze = subprocess.check_output([sys.executable,'-m','pip','freeze'],text=True)
+    (output/f'config/pip_freeze_at_{update}.txt').write_text(freeze)
+    stop = [False]
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.__setitem__(0, True))
+    stream = sample_stream(a.shards, a.lr, manifest, a.cache, cursor, config, a.workers)
+    def payload():
+        return {'schema':1, 'params':model.state_dict(), 'params_ema':ema.state_dict(),
+                'optimizer':optimizer.state_dict(), 'update':update, 'cursor':cursor,
+                'best_psnr':best, 'identity':identity, 'environment':environment,
+                'python_rng':random.getstate(), 'numpy_rng':np.random.get_state(),
+                'torch_rng':torch.get_rng_state(), 'cuda_rng':torch.cuda.get_rng_state_all()}
+    target = min(config['total_updates'], update + a.stop_after)
+    torch.cuda.reset_peak_memory_stats()
+    with (output/'metrics.jsonl').open('a', buffering=1) as log:
+        try:
+            while update < target and not stop[0]:
+                started = time.monotonic()
+                next_update = update + 1
+                for param in flow: param.requires_grad_(next_update >= config['fix_flow'])
+                update_lr(optimizer, next_update, config)
+                optimizer.zero_grad(set_to_none=True)
+                loss_value = 0
+                for lq, gt, next_cursor, count in microbatches(stream, config['effective_batch'], a.microbatch):
+                    lq, gt = lq.cuda(), gt.cuda()
+                    loss = criterion(model(lq), gt) * (count / config['effective_batch'])
+                    if not torch.isfinite(loss): raise RuntimeError('Non-finite loss')
+                    loss.backward()
+                    loss_value += loss.detach().item()
+                    del lq, gt, loss
+                if not torch.stack([torch.isfinite(v.grad).all() for v in model.parameters() if v.grad is not None]).all():
+                    raise RuntimeError('Non-finite gradients; update not committed')
+                optimizer.step()
+                update, cursor = next_update, next_cursor
+                with torch.no_grad():
+                    for target_param, source_param in zip(ema.parameters(), model.parameters()):
+                        target_param.mul_(config['ema_decay']).add_(source_param, alpha=1-config['ema_decay'])
+                torch.cuda.synchronize()
+                record = {'update':update, 'loss':loss_value, 'seconds':time.monotonic()-started,
+                          'lr':optimizer.param_groups[0]['lr'], 'cursor':cursor,
+                          'peak_gib':torch.cuda.max_memory_allocated()/2**30}
+                log.write(json.dumps(record)+'\n')
+                print('TRAIN '+json.dumps(record), flush=True)
+                # Match official VideoRecurrentModel: validation uses raw net_g.
+                if update % config['validate_every'] == 0 or (a.validate_at_end and update == target):
+                    # Save before validation so validation OOM cannot lose updates.
+                    save_checkpoint(last, payload())
+                    result = evaluate(model, a.vid4)
+                    best = max(best, result['psnr'])
+                    folder = output/'evaluation'; folder.mkdir(exist_ok=True)
+                    (folder/f'vid4_{update}_params.json').write_text(json.dumps(result, indent=2))
+                if update % config['save_every'] == 0 or update == target or stop[0]:
+                    save_checkpoint(last, payload())
+                if update % 5000 == 0:
+                    save_checkpoint(output/f'checkpoints/update_{update}.pt', payload())
+            if update and (stop[0] or update == target):
+                save_checkpoint(last, payload())
+        finally:
+            stream.close()
+    print(f'RUN_COMPLETE update={update} checkpoint={last}', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,2 +1,85 @@
-# basicvsr-colab-adapter
-BasicVSR BIx4 baseline training on Colab with staged Vimeo90K HR shards, paired bicubic LR, and resumable checkpoints.
+# BasicVSR BI×4 Colab adapter
+
+Train the official BasicSR BasicVSR architecture on the complete 64,612-clip
+Vimeo90K training split, using existing RRN-format HR LMDB shards and one paired
+MATLAB-compatible bicubic LR LMDB. RRN models, Gaussian degradation, padding,
+losses and training schedules are not used.
+
+## Version and experiment contract
+
+- BasicSR commit: `8d56e3a045f9fb3e1d8872f92ee4a4f07f886b0a`.
+- 64 features, 30 blocks, HR crop 256, LR crop 64, seven frames mirrored to 14.
+- Effective batch 8; microbatch defaults to 1 with eight backward passes/update.
+- Adam 2e-4, betas (0.9, 0.99), cosine over 300,000 optimizer updates to 1e-7.
+- SPyNet pretrained initialization, flow multiplier 0.125, `fix_flow=5000`.
+  Match BasicSR's exact boundary: unfreeze at update 5000.
+- FP32 reference; no automatic AMP, patch reduction or GPU upgrade.
+- EMA 0.999 is saved. **Official `VideoRecurrentModel.test()` uses raw `net_g`,
+  so periodic Vid4 and the default evaluator use `params`, not EMA.** EMA
+  evaluations must be explicitly labeled separately.
+- Shard-order then within-shard shuffling differs from global random sampling;
+  retain this documented adaptation in future comparisons. No training subset.
+- Adapter checkpoints are full custom `.pt` states, not BasicSR `.state` files.
+
+## Storage
+
+Code and notebooks belong in GitHub; data and results belong in Drive:
+
+```
+MyDrive/train_ai/datasets/vimeo90k/vimeo90k_shards/
+MyDrive/train_ai/datasets/vimeo90k/vimeo90k_train_LRx4.lmdb/
+MyDrive/train_ai/datasets/Vid4/
+MyDrive/train_ai/projects/BasicVSR/
+```
+
+The LR Drive folder contains `data.mdb.partNNN`, `parts.json`, `preparation.json`,
+`meta_info.txt`, `status.json`, and `execution.json`. Parts are transport chunks,
+not sample shards. The connector has a downstream 100 MiB limit, so use 96 MiB
+parts. `stage_assets.py` verifies part hashes, reconstructs the original
+6,710,886,400-byte LMDB locally and verifies its whole SHA-256. HR shards stay
+unchanged. Vid4 GT/BIx4 travels in a split ZIP with an independent hash.
+
+## Notebook workflow
+
+Use the version-pinned notebook in `notebooks/`. CPU preparation and GPU testing
+are separate. Finish uploads and local checks before allocating a GPU. For the
+initial Colab test select **T4**, never silently upgrade to L4.
+
+1. Clone this adapter at the notebook's exact revision; install dependencies.
+2. Install the pinned BasicSR checkout. The only source compatibility patch
+   redirects torchvision's removed `functional_tensor` grayscale import.
+3. Mount Drive and verify the asset inventory before expensive staging.
+4. Reconstruct local LR and Vid4, download official SPyNet and evaluation weights.
+5. Run a short, isolated T4 test, save and resume it, then inspect outputs.
+6. Only after tests pass, start the formal output directory. Its first 300
+   updates use the final 300,000-update LR schedule and can be continued.
+
+DataLoader augmentation is deterministic by occurrence, independently of worker
+prefetch. The data cursor is committed only after an entire effective batch.
+Samples at shard boundaries are carried through the same update, not dropped.
+Changing microbatch affects floating-point summation and is recorded.
+
+Staging resumes partial copies, retries I/O errors, prefetches one future HR
+shard and evicts only completed, unprotected cache directories when necessary.
+Checkpoints include raw/EMA weights, optimizer, update-derived LR state, data
+cursor, RNG states, data identity and code/environment versions. Saving retains
+the previous state and checks the written file's SHA-256. SIGINT/SIGTERM stop
+at an update boundary; a hard runtime deletion can only recover saved updates.
+
+Vid4 uses full sequences, Y PSNR/SSIM, border 0 and sequence-equal averaging.
+Do not silently switch to chunks that reset temporal propagation. Report the
+fixed final checkpoint as the primary result; label Vid4-selected checkpoints.
+
+## Local validation
+
+`tests/test_pipeline.py` tests crop/pair alignment, mirror sequence, deterministic
+resume, gradient accumulation, cache continuation/protection, chunk integrity,
+checkpoint rotation and LR endpoint. `tests/full_model_smoke.py` runs the full
+official 64-feature/30-block model forward/backward on CPU using a local pinned
+BasicSR source under `output/BasicSR`; it does not use Colab GPU credits.
+
+Validation status and dataset verification evidence are saved under `output/`
+locally and summarized in the execution report, not committed as training data.
+
+Upstream BasicSR is Apache-2.0; this repository references its pinned source
+rather than copying its model implementation.

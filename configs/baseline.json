@@ -1,0 +1,21 @@
+{
+  "basicsr_commit": "8d56e3a045f9fb3e1d8872f92ee4a4f07f886b0a",
+  "seed": 0,
+  "num_feat": 64,
+  "num_block": 30,
+  "scale": 4,
+  "gt_size": 256,
+  "flip_sequence": true,
+  "effective_batch": 8,
+  "total_updates": 300000,
+  "lr": 0.0002,
+  "eta_min": 0.0000001,
+  "betas": [0.9, 0.99],
+  "fix_flow": 5000,
+  "flow_lr_mul": 0.125,
+  "ema_decay": 0.999,
+  "save_every": 1000,
+  "validate_every": 5000,
+  "precision": "fp32",
+  "sampling": "shard_shuffle_then_clip_shuffle_v1"
+}
